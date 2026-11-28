@@ -1,0 +1,7 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "type": "java", "request": "launch", "name": "UnoPixel Server", "mainClass": "server.ServerMain", "cwd": "${workspaceFolder}" },
+    { "type": "java", "request": "launch", "name": "UnoPixel Client", "mainClass": "client.ClientMain", "cwd": "${workspaceFolder}" }
+  ]
+}
