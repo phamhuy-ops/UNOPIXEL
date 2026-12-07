@@ -26,6 +26,14 @@ public class GameEngineTest {
         assertEquals(37, engine.stockCount());
     }
 
+    @Test public void firstTurnCanStartWithAnyPlayerAndRunsClockwise() {
+        var engine = new GameEngine(List.of("A", "B", "C"));
+        engine.startWith("C");
+        assertEquals("C", engine.current());
+        assertEquals(1, engine.direction());
+        assertThrows(IllegalArgumentException.class, () -> engine.startWith("Z"));
+    }
+
     @Test public void replacesAnActionOpener() {
         var first = number("first", R, 8);
         var action = new Card("action", R, SKIP, -1);

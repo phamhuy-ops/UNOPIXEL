@@ -7,6 +7,7 @@ import java.awt.*;
 import java.awt.geom.AffineTransform;
 import java.awt.geom.Arc2D;
 import java.awt.geom.Path2D;
+import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -22,12 +23,14 @@ final class GamePanel extends JPanel {
     private static final double CARD_ZOOM = 1.5;
     private static final int OPPONENT_CARD_LIMIT = 7;
     private static final int OPEN_HAND_LIMIT = 10;
+    private static final int MAX_OPEN_CARDS = 14;
     private static final int COLOR_STACK_THRESHOLD = 18;
     private static final long LIFT_DURATION_MS = 145;
     private static final long PLAY_DURATION_MS = 375;
     private static final long DRAW_DURATION_MS = 620;
     private static final long DRAW_STAGGER_MS = 95;
     private static final long WHEEL_DURATION_MS = 620;
+    private static final long UNO_BURST_DURATION_MS = 3000;
     private static final long DIRECTION_DURATION_MS = 2000;
     private static final String WILD_KEYS = "RBGY";
     private static final int WHEEL_TILE = 64;
@@ -44,6 +47,8 @@ final class GamePanel extends JPanel {
     private PlayMotion playedCard;
     private final java.util.ArrayDeque<PlayMotion> playQueue = new java.util.ArrayDeque<>();
     private long playStarted;
+    private long unoBurstStarted;
+    private String unoBurstPlayer = "";
     private long directionStarted;
     private int directionEffect = 1;
     private String reverseInFlight;
@@ -51,7 +56,7 @@ final class GamePanel extends JPanel {
 
     private final Sprites sprites;
     private final CardSounds cardSounds;
-    private final Path arenaAssets;
+    private final Path arenaAssets, effectAssets;
     private BufferedImage arena;
     private final Sender sender;
     private final LoginPanel login;
@@ -130,6 +135,13 @@ final class GamePanel extends JPanel {
     private final BufferedImage unoArt;
     private final BufferedImage unoDisabledArt;
     private final BufferedImage unoGlow;
+    private final BufferedImage unoWarningArt;
+    private final BufferedImage unoWarningGlow;
+    private final java.util.Map<String, Long> unoSince = new java.util.HashMap<>();
+    private final Timer unoWarningTimer = new Timer(1000, event -> {
+        board.repaint();
+        localBadge.getParent().repaint();
+    });
     private final Timer glowPulse = new Timer(45, event -> {
         if (!repaintGlows()) ((Timer) event.getSource()).stop();
     });
@@ -141,6 +153,12 @@ final class GamePanel extends JPanel {
     private long stackStarted;
     private String penaltyPlayer;
     private int penaltyAmount;
+    private double stockShown = -1, stockCap; // cards drawn in the pile; eases towards the server's count so it thins and refills visibly
+    private long stockTick, refillStarted;
+    private int lastStock = -1, refillTo;
+    private java.util.List<Discard> refillSources = java.util.List.of(); // the discards that fly back, each with its own spot and turn
+    private static final long REFILL_MS = 1800;
+    private boolean caughtPenalty; // the +N shown for a missed UNO: nobody has to draw, so it clears itself
     private long penaltyStarted;
     private UiSize uiSize = UiSize.NORMAL;
     private JsonArray hand = new JsonArray();
@@ -181,8 +199,11 @@ final class GamePanel extends JPanel {
         unoDisabledArt = new java.awt.image.RescaleOp(
             new float[] {.50f, .50f, .50f, 1f}, new float[4], null).filter(unoArt, null);
         unoGlow = createPixelGlow(unoArt);
+        unoWarningArt = createUnoMarkArt();
+        unoWarningGlow = createPixelGlow(unoWarningArt, 3);
         cardSounds = new CardSounds(assets);
         arenaAssets = assets.resolve("arena");
+        effectAssets = assets.resolve("effects");
         this.login = login;
         this.avatars = avatars;
         this.sender = sender;
@@ -203,12 +224,15 @@ final class GamePanel extends JPanel {
 
             @Override protected void paintComponent(Graphics graphics) {
                 super.paintComponent(graphics);
-                if (player == null || !player.equals(activeTurnPlayer())) return;
+                if (player == null) return;
                 int padding = gamePixels(3);
                 int size = gamePixels(PROFILE_SIZE) + 2 * padding;
                 int labelHeight = graphics.getFontMetrics(badgeFont()).getHeight() + 2 * padding;
-                int y = badgeTop(localBadge.getHeight() / 2, size, labelHeight, gamePixels(4));
-                paintTurnGlow((Graphics2D) graphics, localBadge.getX() + gamePixels(17), localBadge.getY() + y, size);
+                int y = localBadge.getY() + badgeTop(localBadge.getHeight() / 2, size, labelHeight, gamePixels(4));
+                int x = localBadge.getX() + gamePixels(17);
+                if (player.equals(activeTurnPlayer())) paintTurnGlow((Graphics2D) graphics, x, y, size);
+                // Drawn here, not in the badge, because the badge component clips anything left of it.
+                if (unoMarkShown(player)) paintUnoMark(graphics, x - gamePixels(4), y, size, true);
             }
 
             @Override public void doLayout() {
@@ -218,14 +242,18 @@ final class GamePanel extends JPanel {
                 int gap = gamePixels(10);
                 int rightInset = gamePixels(28);
                 int badgeWidth = gamePixels(PROFILE_SIZE + 54);
-                int available = Math.max(1, getWidth() - badgeWidth - buttonWidth - 2 * gap - rightInset);
                 double scale = handScale(getHeight());
                 int cardWidth = (int) Math.round(scale * 22);
-                int handWidth = Math.min(available, cardWidth + (int) Math.ceil(maxHandSpread(hand.size(), cardWidth)));
-                int left = Math.max(0, Math.min((getWidth() - badgeWidth - handWidth - gap) / 2,
-                    available - handWidth));
-                localBadge.setBounds(left, 0, badgeWidth, getHeight());
-                cards.setBounds(left + badgeWidth + gap, 0, handWidth, getHeight());
+                // The card area is as wide as 14 cards (3 per colour plus 2 actions) and sits in the middle of the row;
+                // with more cards they overlap inside it, so neither the area nor the profile badge moves.
+                int handWidth = cardWidth + (int) Math.ceil(handSpread(MAX_OPEN_CARDS, cardWidth, -1));
+                int maxRight = getWidth() - rightInset - buttonWidth - gap;
+                int cardsLeft = Math.min((getWidth() - handWidth) / 2, maxRight - handWidth);
+                int badgeLeft = Math.max(0, cardsLeft - gap - badgeWidth);
+                cardsLeft = Math.max(cardsLeft, badgeLeft + badgeWidth + gap);
+                handWidth = Math.max(1, Math.min(handWidth, maxRight - cardsLeft));
+                localBadge.setBounds(badgeLeft, 0, badgeWidth, getHeight());
+                cards.setBounds(cardsLeft, 0, handWidth, getHeight());
                 int buttonX = getWidth() - rightInset - buttonWidth;
                 int freeHeight = Math.max(0, getHeight() - unoSize
                     - (pass.isVisible() ? passSize.height + gamePixels(6) : 0));
@@ -261,6 +289,14 @@ final class GamePanel extends JPanel {
         });
         timer = new Timer(16, event -> {
             long now = System.nanoTime();
+            if (state != null && state.has("stock")) {
+                int target = state.get("stock").getAsInt();
+                double step = stockCap / 1.4 * Math.min(.1, (now - stockTick) / 1e9); // a full pile takes ~1.4 s to appear
+                double refill = animationProgress(refillStarted, REFILL_MS);
+                if (refill < 1) stockShown = refillTo * Math.max(0, Math.min(1, (refill - .15) / .75)); // new deck stacks up as the cards land
+                else stockShown = stockShown < 0 ? target : stockShown + Math.max(-step, Math.min(step, target - stockShown));
+            }
+            stockTick = now;
             incomingCards.values().removeIf(start -> now - start >= DRAW_DURATION_MS * 1_000_000L);
             opponentDraws.values().removeIf(draw -> now - draw.startsAt(draw.count() - 1) >= DRAW_DURATION_MS * 1_000_000L);
             if (!flights.isEmpty() && ++frame >= 16) {
@@ -287,11 +323,18 @@ final class GamePanel extends JPanel {
                 sender.send("PLAY_CARD", "cardId", wildPreview.id(),
                     "chosenColor", String.valueOf(WILD_KEYS.charAt(wildChoice)));
             }
+            if (unoBurstStarted != 0 && animationProgress(unoBurstStarted, UNO_BURST_DURATION_MS) >= 1)
+                unoBurstStarted = 0;
+            if (caughtPenalty && animationProgress(penaltyStarted, 1400) >= 1) {
+                caughtPenalty = false;
+                penaltyPlayer = null;
+            }
             boolean lifting = updateHandLifts();
             if (flights.isEmpty() && incomingCards.isEmpty() && opponentDraws.isEmpty()
                 && playedCard == null && !lifting && (wildChoice < 0 || wildSent) && penaltyPlayer == null
                 && animationProgress(stackStarted, 480) >= 1
-                && animationProgress(directionStarted, DIRECTION_DURATION_MS) >= 1)
+                && animationProgress(directionStarted, DIRECTION_DURATION_MS) >= 1
+                && unoBurstStarted == 0 && animationProgress(refillStarted, REFILL_MS) >= 1 && (state == null || !state.has("stock") || Math.abs(stockShown - state.get("stock").getAsInt()) < .01))
                 ((Timer) event.getSource()).stop();
             repaint();
         });
@@ -360,12 +403,15 @@ final class GamePanel extends JPanel {
     }
 
     private static BufferedImage createPixelGlow(BufferedImage art) {
+        return createPixelGlow(art, Math.max(1, art.getWidth() / 48));
+    }
+
+    private static BufferedImage createPixelGlow(BufferedImage art, int unit) {
         int width = art.getWidth(), height = art.getHeight();
         var glow = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 if ((art.getRGB(x, y) >>> 24) < 128) continue;
-                int unit = Math.max(1, width / 48);
                 for (int dy = -3 * unit; dy <= 3 * unit; dy++) {
                     for (int dx = -3 * unit; dx <= 3 * unit; dx++) {
                         int gx = x + dx, gy = y + dy;
@@ -448,6 +494,143 @@ final class GamePanel extends JPanel {
             paintPenaltyAmount((Graphics2D) graphics, penaltyAmount, center.x, center.y,
                 penaltyNumberOpacity(), height);
         }
+        if (unoBurstStarted != 0) paintUnoBurst((Graphics2D) graphics);
+    }
+
+    private void paintUnoBurst(Graphics2D graphics) {
+        double elapsed = (System.nanoTime() - unoBurstStarted) / 1_000_000.0;
+        double progress = Math.max(0, Math.min(1, elapsed / UNO_BURST_DURATION_MS));
+        if (progress >= 1) return;
+        int[] cardHeight = new int[1];
+        Point at = unoEffectAnchor(unoBurstPlayer, cardHeight);
+        if (at == null) return;
+        double alpha = Math.min(1, (UNO_BURST_DURATION_MS - elapsed) / 600); // fades over the last 0.6 s
+        // Same lettering as the "+N" penalty, popping in and rising slightly before it fades.
+        double pop = elapsed < 140 ? .6 + .55 * elapsed / 140 : elapsed < 280 ? 1.15 - .15 * (elapsed - 140) / 140 : 1;
+        var g = (Graphics2D) graphics.create();
+        g.translate(at.x, at.y - gamePixels(10) * Math.sin(Math.PI * Math.min(1, elapsed / 580)));
+        paintUnoSparkle(g, cardHeight[0], progress, elapsed, alpha);
+        g.scale(pop, pop);
+        // Side seats follow their card fan: the left fan climbs to the right, the right fan sinks to the right.
+        int seatOffset = Math.floorMod(players.indexOf(unoBurstPlayer) - players.indexOf(player), players.size());
+        boolean side = !unoBurstPlayer.equals(player) && !isNorthSeat(seatOffset);
+        paintBigPixelText(g, "UNO", new Color(255, 226, 80), 0, 0, alpha, cardHeight[0], 5, 4, 0, side ? (seatOffset == 1 ? -.42 : .24) : 0);
+        g.dispose();
+    }
+
+    private static final Color[] STAR_COLOURS = {new Color(254, 0, 0), new Color(40, 120, 255), new Color(40, 190, 70),
+        new Color(255, 226, 80)};
+    private static final BufferedImage[] STAR_ART = new BufferedImage[STAR_COLOURS.length];
+
+    /** The star asset (assets/effects/star.png) squeezed to a 25-cell grid and tinted; null when the file is missing. */
+    private BufferedImage starArt(int colour) {
+        if (STAR_ART[colour] != null) return STAR_ART[colour];
+        try {
+            var source = ImageIO.read(effectAssets.resolve("star.png").toFile());
+            int n = 25, block = source.getWidth() / n;
+            var art = new BufferedImage(n + 2, n + 2, BufferedImage.TYPE_INT_ARGB); // one spare cell all round for the outline
+            for (int y = 0; y < n; y++)
+                for (int x = 0; x < n; x++) {
+                    int solid = 0;
+                    for (int dy = 0; dy < block; dy++)
+                        for (int dx = 0; dx < block; dx++)
+                            if ((source.getRGB(x * block + dx, y * block + dy) >>> 24) >= 128) solid++;
+                    if (solid * 2 >= block * block) art.setRGB(x + 1, y + 1, STAR_COLOURS[colour].getRGB());
+                }
+            int rim = new Color(23, 17, 29, 255).getRGB(); // thin and translucent so it separates the star without weighing it down
+            for (int y = 0; y < n + 2; y++)
+                for (int x = 0; x < n + 2; x++) {
+                    if (art.getRGB(x, y) != 0) continue;
+                    boolean near = (y > 0 && art.getRGB(x, y - 1) == STAR_COLOURS[colour].getRGB()) || (y < n + 1 && art.getRGB(x, y + 1) == STAR_COLOURS[colour].getRGB())
+                        || (x > 0 && art.getRGB(x - 1, y) == STAR_COLOURS[colour].getRGB()) || (x < n + 1 && art.getRGB(x + 1, y) == STAR_COLOURS[colour].getRGB());
+                    if (near) art.setRGB(x, y, rim);
+                }
+            return STAR_ART[colour] = art;
+        } catch (IOException | RuntimeException ex) {
+            return null;
+        }
+    }
+
+    /** Turns pixel art on its own grid (nearest sample), so a tilted sprite still has square, aligned pixels. */
+    private static BufferedImage tiltedArt(BufferedImage art, double radians) {
+        int n = art.getWidth();
+        var out = new BufferedImage(n, n, BufferedImage.TYPE_INT_ARGB);
+        double cos = Math.cos(radians), sin = Math.sin(radians), mid = n / 2.0;
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                int sx = (int) Math.floor(mid + (x + .5 - mid) * cos + (y + .5 - mid) * sin);
+                int sy = (int) Math.floor(mid - (x + .5 - mid) * sin + (y + .5 - mid) * cos);
+                if (sx >= 0 && sy >= 0 && sx < n && sy < n) out.setRGB(x, y, art.getRGB(sx, sy));
+            }
+        return out;
+    }
+
+    /** Pixel sunburst rays plus UNO-coloured stars behind the lettering; centred on (0, 0) of g. */
+    private void paintUnoSparkle(Graphics2D g, int cardHeight, double progress, double elapsed, double alpha) {
+        int unit = Math.max(2, gamePixels(2)), radius = cardHeight * 2;
+        double reveal = Math.min(1, elapsed / 450), spin = elapsed / 6000 * Math.PI * 2;
+        for (int y = -radius; y < radius; y += unit)
+            for (int x = -radius; x < radius; x += unit) {
+                double distance = Math.hypot(x, y) / (radius * reveal + 1);
+                if (distance >= 1) continue;
+                double turn = (Math.atan2(y, x) + spin) / (Math.PI * 2) * 14;
+                if (turn - Math.floor(turn) > .5) continue;
+                int level = (int) ((1 - distance) * 4); // four flat brightness steps keep it pixel-art
+                if (level == 0) continue;
+                g.setColor(new Color(255, 214, 77, (int) (level * 34 * alpha)));
+                g.fillRect(x, y, unit, unit);
+            }
+        // Stars burst out of the lettering at their own tilt, drift outwards for the rest of the animation and fade with it.
+        double[] tilt = {-28, 17, 35, -12, 24, -38, 9, -20};
+        for (int i = 0; i < tilt.length; i++) {
+            double born = .02 + i * .02, flight = Math.max(0, Math.min(1, (progress - born) / .4)); // each star flies out in ~1.2 s
+            if (flight == 0) continue;
+            double ease = 1 - Math.pow(1 - flight, 2.6), angle = Math.toRadians(-160 + i * 45 + (i % 2) * 12);
+            double reach = 1.0 + (i % 3) * .25;
+            int cx = (int) (Math.cos(angle) * cardHeight * reach * 1.2 * ease),
+                cy = (int) (Math.sin(angle) * cardHeight * reach * .8 * ease + Math.sin(elapsed / 240 + i) * unit);
+            var base = starArt(i % STAR_COLOURS.length);
+            if (base == null) continue;
+            int cell = Math.max(1, (int) Math.round(cardHeight * (.009 + (i % 3) * .002) * Math.min(1, flight * 6)));
+            var art = tiltedArt(base, Math.toRadians(tilt[i]));
+            var star = (Graphics2D) g.create();
+            star.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            star.setComposite(AlphaComposite.SrcOver.derive((float) alpha));
+            star.translate(cx, cy);
+            star.drawImage(art, -art.getWidth() * cell / 2, -art.getHeight() * cell / 2, art.getWidth() * cell, art.getHeight() * cell, null);
+            star.dispose();
+        }
+    }
+
+    /** Centre of a player's cards in this panel's coordinates, plus the card height the lettering is sized from. */
+    private Point unoEffectAnchor(String name, int[] cardHeight) {
+        if (name == null || players.isEmpty()) return null;
+        if (name.equals(player)) {
+            if (cards.getComponentCount() == 0) return null;
+            JButton middle = handButton(cards.getComponentCount() / 2);
+            cardHeight[0] = middle.getIcon().getIconHeight();
+            return SwingUtilities.convertPoint(cards, cards.getWidth() / 2,
+                middle.getY() + middle.getHeight() - cardHeight[0] / 2, this);
+        }
+        int seat = players.indexOf(name), south = players.indexOf(player);
+        if (seat < 0 || south < 0 || state == null || !state.getAsJsonObject("counts").has(name)) return null;
+        int offset = Math.floorMod(seat - south, players.size());
+        boolean north = isNorthSeat(offset);
+        var layout = board.opponentHandLayout(state.getAsJsonObject("counts").get(name).getAsInt(),
+            board.opponentScale(), north, !north && offset == 1);
+        if (layout.length == 0) return null;
+        cardHeight[0] = (int) Math.round(34 * board.opponentScale());
+        var centre = layout[layout.length / 2];
+        if (north) return SwingUtilities.convertPoint(board, centre.x(), centre.y(), this);
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+        for (var slot : layout) {
+            minX = Math.min(minX, slot.x());
+            maxX = Math.max(maxX, slot.x());
+            minY = Math.min(minY, slot.y());
+            maxY = Math.max(maxY, slot.y());
+        }
+        // Middle of the fan itself, so the lettering sits on the cards rather than above them.
+        return SwingUtilities.convertPoint(board, (minX + maxX) / 2, (minY + maxY) / 2 + cardHeight[0] / 5, this);
     }
 
     private void paintDrawnCards(Graphics2D graphics) {
@@ -615,6 +798,80 @@ final class GamePanel extends JPanel {
         g.setColor(ink);
         g.drawString(remaining, countX + (countWidth - fm.stringWidth(remaining)) / 2,
             countY + padding + fm.getAscent());
+        if (!name.equals(player) && unoMarkShown(name)) {
+            int south = players.indexOf(player), seat = players.indexOf(name);
+            boolean left = south >= 0 && Math.floorMod(seat - south, players.size()) == 1;
+            paintUnoMark(g, left ? x - gap : countX + countWidth + gap, y, size, left);
+        }
+    }
+
+    private static final int MARK_MARGIN = 10, MARK_OUTLINE = 2; // transparent border so the yellow glow has room
+
+    /** Red "!" with a rounded head that tapers to a rounded tip, flat two-tone with an extruded side, plus a dot; margin is left for the glow. */
+    private static BufferedImage createUnoMarkArt() {
+        final int barWidth = 17, barHeight = 46, gap = 11, dot = 14, height = barHeight + gap + dot;
+        final int cols = barWidth + 2 * (MARK_OUTLINE + MARK_MARGIN), rows = height + 2 * (MARK_OUTLINE + MARK_MARGIN), centre = cols / 2;
+        boolean[][] shape = new boolean[rows][cols];
+        int[][] fill = new int[rows][cols];
+        for (int y = 0; y < height; y++) {
+            double half;
+            if (y < barHeight) {
+                half = barWidth / 2.0 - (y < 5 ? 5 - Math.sqrt(25 - Math.pow(4.5 - y, 2)) : 0);
+                if (y > 26) half -= 4.0 * (y - 26) / (barHeight - 27);
+                if (y >= barHeight - 2) half -= 1.5 * (y - (barHeight - 3));
+            } else {
+                double dy = y - (barHeight + gap + dot / 2.0 - .5);
+                half = y < barHeight + gap ? -1 : Math.sqrt(Math.max(-1, dot * dot / 4.0 - dy * dy));
+            }
+            for (int x = 0; x < cols; x++) {
+                if (Math.abs(x - centre) > half) continue;
+                int row = y + MARK_OUTLINE + MARK_MARGIN, col = x;
+                shape[row][col] = true;
+                double along = y < barHeight ? (double) y / barHeight : (double) (y - barHeight - gap) / dot;
+                fill[row][col] = along < .62 ? 0xFFFE0000 : 0xFFC00010; // same flat two-tone face as the UNO lettering
+            }
+        }
+        var art = new BufferedImage(cols, rows, BufferedImage.TYPE_INT_ARGB);
+        for (int depth = 3; depth >= 1; depth--) // 2.5D side sliding down-right, like the UNO lettering
+            for (int y = 0; y < rows - depth; y++)
+                for (int x = 0; x < cols - depth; x++) if (shape[y][x]) art.setRGB(x + depth, y + depth, depth % 2 == 0 ? 0xFF0C070A : 0xFF140B0F);
+        for (int y = 0; y < rows; y++)
+            for (int x = 0; x < cols; x++) if (shape[y][x]) art.setRGB(x, y, fill[y][x]);
+        for (int ring = 0; ring < MARK_OUTLINE; ring++) { // grow the outline one pixel per pass
+            var grown = new java.util.ArrayList<int[]>();
+            for (int y = 0; y < rows; y++)
+                for (int x = 0; x < cols; x++) {
+                    if ((art.getRGB(x, y) >>> 24) != 0) continue;
+                    if ((y > 0 && (art.getRGB(x, y - 1) >>> 24) != 0) || (y < rows - 1 && (art.getRGB(x, y + 1) >>> 24) != 0)
+                        || (x > 0 && (art.getRGB(x - 1, y) >>> 24) != 0) || (x < cols - 1 && (art.getRGB(x + 1, y) >>> 24) != 0))
+                        grown.add(new int[] {x, y});
+                }
+            for (int[] point : grown) art.setRGB(point[0], point[1], 0xFF1C0F14);
+        }
+        return art;
+    }
+
+    private boolean unoMarkShown(String name) {
+        Long since = unoSince.get(name);
+        if (since == null) return false;
+        long blink = System.nanoTime() - since - 1_000_000_000L; // appears after 1s, then 0.5s on / 0.5s off
+        return blink >= 0 && (blink / 500_000_000L) % 2 == 0;
+    }
+
+    /** Pixel "!" burst: its right edge sits at edgeX when left is true, otherwise its left edge. */
+    private void paintUnoMark(Graphics g, int edgeX, int y, int size, boolean left) {
+        // The "!" itself (without its glow margin) is 75% as tall as the profile photo.
+        double scale = .75 * gamePixels(PROFILE_SIZE) / (unoWarningArt.getHeight() - 2 * MARK_MARGIN);
+        int height = (int) Math.round(unoWarningArt.getHeight() * scale), width = (int) Math.round(unoWarningArt.getWidth() * scale);
+        int gap = gamePixels(30) - (int) Math.round(MARK_MARGIN * scale); // keep clear of the profile photo
+        int x = left ? edgeX - gap - width : edgeX + gap, top = y + (size - height) / 2;
+        var pixelated = (Graphics2D) g.create();
+        pixelated.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        pixelated.setComposite(AlphaComposite.SrcOver.derive(glowOpacity()));
+        pixelated.drawImage(unoWarningGlow, x, top, width, height, null);
+        pixelated.setComposite(AlphaComposite.SrcOver);
+        pixelated.drawImage(unoWarningArt, x, top, width, height, null);
+        pixelated.dispose();
     }
 
     private static BufferedImage turnGlow() {
@@ -625,6 +882,8 @@ final class GamePanel extends JPanel {
         return createPixelGlow(mask);
     }
 
+    private static int haloReach(int size) { return Math.round(size * .8f); }
+
     private static float glowOpacity() {
         return (float) (.83 + .15 * Math.sin(System.nanoTime() / 230_000_000.0));
     }
@@ -632,6 +891,12 @@ final class GamePanel extends JPanel {
     private static void paintTurnGlow(Graphics2D graphics, int x, int y, int size) {
         var g = (Graphics2D) graphics.create();
         g.setComposite(AlphaComposite.SrcOver.derive(glowOpacity()));
+        float radius = size / 2f + haloReach(size);
+        float cx = x + size / 2f, cy = y + size / 2f;
+        g.setPaint(new RadialGradientPaint(cx, cy, radius, new float[] {0, (size / 2f) / radius, .55f, 1},
+            new Color[] {new Color(255, 214, 77, 255), new Color(255, 214, 77, 230),
+                new Color(255, 214, 77, 110), new Color(255, 214, 77, 0)}));
+        g.fill(new Rectangle2D.Float(cx - radius, cy - radius, 2 * radius, 2 * radius));
         g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
         int inset = Math.round(size * (3f / 42));
         int side = size + 2 * inset;
@@ -641,9 +906,14 @@ final class GamePanel extends JPanel {
 
     private boolean repaintGlows() {
         if (!isShowing()) return false;
+        boolean marks = !unoSince.isEmpty();
+        if (marks) {
+            board.repaint();
+            localBadge.getParent().repaint();
+        }
         if (uno.isEnabled()) uno.repaint();
         String active = activeTurnPlayer();
-        if (active.isEmpty()) return uno.isEnabled();
+        if (active.isEmpty()) return uno.isEnabled() || marks;
         JComponent surface;
         Point anchor;
         if (active.equals(player)) {
@@ -652,7 +922,7 @@ final class GamePanel extends JPanel {
         } else {
             int seat = players.indexOf(active);
             int south = players.indexOf(player);
-            if (seat < 0 || south < 0) return uno.isEnabled();
+            if (seat < 0 || south < 0) return uno.isEnabled() || marks;
             surface = board;
             anchor = board.opponentBadgeAnchor(Math.floorMod(seat - south, players.size()));
         }
@@ -661,13 +931,26 @@ final class GamePanel extends JPanel {
         int labelHeight = getFontMetrics(badgeFont()).getHeight() + 2 * padding;
         int top = badgeTop(anchor.y, size, labelHeight, gamePixels(4));
         Point corner = SwingUtilities.convertPoint(surface, anchor.x, top, this);
-        int inset = Math.round(size * (3f / 42)) + 1;
+        int inset = haloReach(size) + 1;
         repaint(corner.x - inset, corner.y - inset, size + 2 * inset, size + 2 * inset);
         return true;
     }
 
-    private void dimPenaltyCard(Graphics2D g, int x, int y, int width, int height) {
-        int alpha = (int) Math.round(150 * animationProgress(penaltyStarted, 200));
+    /** 0..1 strength of the grey-out over a player's cards: while they take a penalty or while their UNO shows. */
+    private double dimAmount(String name) {
+        if (name != null && name.equals(penaltyPlayer)) return animationProgress(penaltyStarted, 200);
+        if (unoBurstStarted == 0 || name == null || !name.equals(unoBurstPlayer)) return 0;
+        double progress = animationProgress(unoBurstStarted, UNO_BURST_DURATION_MS);
+        return Math.min(progress * UNO_BURST_DURATION_MS / 200, progress < .76 ? 1 : Math.max(0, (1 - progress) / .24));
+    }
+
+    /** True while another player holds the turn: the hand turns grey but can still be browsed. */
+    private boolean waitingForTurn() {
+        return !ended && state != null && state.has("current") && player != null && !player.equals(Wire.string(state, "current"));
+    }
+
+    private void dimPenaltyCard(Graphics2D g, String name, int x, int y, int width, int height) {
+        int alpha = (int) Math.round(150 * Math.max(dimAmount(name), name.equals(player) && waitingForTurn() ? .75 : 0));
         g.setColor(new Color(12, 8, 20, alpha));
         g.fillRect(x, y, width, height);
     }
@@ -681,25 +964,89 @@ final class GamePanel extends JPanel {
     }
 
     private void paintPenaltyAmount(Graphics2D graphics, int count, int x, int y, double opacity, int cardHeight) {
+        paintBigPixelText(graphics, "+" + count, Color.WHITE, x, y, opacity, cardHeight, 0, 3, 0, 0);
+    }
+
+    /**
+     * The big outlined pixel lettering used for penalties ("+4"), sized relative to a card of the given height.
+     * depth adds a 2.5D side, tiltDegrees turns the whole word, and dip (fraction of the text height, positive sinks to the right, negative climbs)
+     * steps the upright letters up or down along a slope.
+     */
+    private void paintBigPixelText(Graphics2D graphics, String value, Color fill, int x, int y, double opacity,
+                                   int cardHeight, int depth, int edgeWidth, double tiltDegrees, double dip) {
         if (opacity <= 0) return;
         var g = (Graphics2D) graphics.create();
+        g.translate(x, y);
+        g.rotate(Math.toRadians(tiltDegrees));
         g.setComposite(AlphaComposite.SrcOver.derive((float) opacity));
         g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_OFF);
-        String value = "+" + count;
-        int edge = Math.max(1, gamePixels(3));
+        int edge = Math.max(1, gamePixels(edgeWidth));
         var context = g.getFontRenderContext();
         var font = login.controlFont().deriveFont(100f);
         double glyphHeight = font.createGlyphVector(context, value).getVisualBounds().getHeight();
         float size = (float) (100 * Math.max(1, penaltyTextHeight(cardHeight) - 2 * edge) / glyphHeight);
         var glyphs = font.deriveFont(size).createGlyphVector(context, value);
         var bounds = glyphs.getVisualBounds();
-        float left = (float) (x - bounds.getCenterX()), baseline = (float) (y - bounds.getCenterY());
+        float left = (float) -bounds.getCenterX(), baseline;
+        java.awt.geom.Rectangle2D area = bounds;
+        java.util.function.BiConsumer<Integer, Integer> drawAt;
+        if (dip == 0 && depth == 0) {
+            baseline = (float) -bounds.getCenterY();
+            drawAt = (dx, dy) -> g.drawGlyphVector(glyphs, left + dx, baseline + dy);
+        } else {
+            // Work on the outlines so the word can be bent smoothly and the font's hairline N can be redrawn cleanly.
+            var outline = new java.awt.geom.Path2D.Double();
+            for (int i = 0; i < glyphs.getNumGlyphs(); i++) {
+                char letter = value.charAt(i);
+                Shape glyph = letter == 'N' ? sturdyN(glyphs.getGlyphOutline(i).getBounds2D()) : glyphs.getGlyphOutline(i);
+                // Letters stay upright; each sits lower than the previous one (dip > 0) or higher (dip < 0), so the word slopes without slanting.
+                double along = glyphs.getNumGlyphs() > 1 ? (double) i / (glyphs.getNumGlyphs() - 1) : 0;
+                double sink = bounds.getHeight() * Math.abs(dip) * (dip > 0 ? along : 1 - along);
+                outline.append(java.awt.geom.AffineTransform.getTranslateInstance(0, sink).createTransformedShape(glyph), false);
+            }
+            Shape word = outline;
+            area = word.getBounds2D();
+            baseline = (float) -area.getCenterY(); // centre the sloped word, not the flat one
+            drawAt = (dx, dy) -> {
+                var layer = (Graphics2D) g.create();
+                layer.translate(left + dx, baseline + dy);
+                layer.fill(word);
+                layer.dispose();
+            };
+        }
+        // Extrusion: stacked copies sliding down-right give the lettering a solid side (2.5D).
+        for (int layer = gamePixels(depth); layer >= 1; layer--) {
+            g.setColor(layer % 2 == 0 ? new Color(12, 7, 10) : new Color(20, 11, 15));
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++) drawAt.accept(dx * edge + layer, dy * edge + layer);
+        }
         g.setColor(new Color(28, 15, 20));
         for (int dx = -1; dx <= 1; dx++)
-            for (int dy = -1; dy <= 1; dy++) g.drawGlyphVector(glyphs, left + dx * edge, baseline + dy * edge);
-        g.setColor(Color.WHITE);
-        g.drawGlyphVector(glyphs, left, baseline);
+            for (int dy = -1; dy <= 1; dy++) drawAt.accept(dx * edge, dy * edge);
+        g.setColor(fill);
+        drawAt.accept(0, 0);
+        if (depth > 0) { // darker lower third, like the shaded face of the lettering
+            g.clipRect((int) Math.floor(left + area.getX()) - edge, (int) Math.floor(baseline + area.getY() + area.getHeight() * .62),
+                (int) Math.ceil(area.getWidth()) + 2 * edge, (int) Math.ceil(area.getHeight()));
+            g.setColor(new Color(235, 160, 20));
+            drawAt.accept(0, 0);
+        }
         g.dispose();
+    }
+
+    /** The font's N has hairline slits that an outline fills in, so it is rebuilt with open wedges between the strokes. */
+    private static Shape sturdyN(java.awt.geom.Rectangle2D box) {
+        double stem = box.getWidth() * .26, diagonal = stem * .8;
+        var n = new java.awt.geom.Area(new java.awt.geom.Rectangle2D.Double(box.getX(), box.getY(), stem, box.getHeight()));
+        n.add(new java.awt.geom.Area(new java.awt.geom.Rectangle2D.Double(box.getMaxX() - stem, box.getY(), stem, box.getHeight())));
+        var slash = new java.awt.geom.Path2D.Double();
+        slash.moveTo(box.getX(), box.getY());
+        slash.lineTo(box.getX() + diagonal, box.getY());
+        slash.lineTo(box.getMaxX(), box.getMaxY());
+        slash.lineTo(box.getMaxX() - diagonal, box.getMaxY());
+        slash.closePath();
+        n.add(new java.awt.geom.Area(slash));
+        return n;
     }
 
     private static void drawBadgeBox(Graphics2D g, int x, int y, int width, int height, Color fill, Color edge) {
@@ -847,6 +1194,10 @@ final class GamePanel extends JPanel {
         player = name;
         ended = false;
         state = null;
+        stockShown = -1;
+        stockCap = 0;
+        lastStock = -1;
+        refillStarted = 0;
         top = message.getAsJsonObject("top");
         players.clear();
         for (var item : message.getAsJsonArray("players")) players.add(item.getAsString());
@@ -910,9 +1261,9 @@ final class GamePanel extends JPanel {
                     var lifted = graphics.create();
                     lifted.translate(0, -Math.min(currentLift(this), availableLift(this)));
                     super.paintComponent(lifted);
-                    if (player != null && player.equals(penaltyPlayer)) {
+                    if (dimAmount(player) > 0 || waitingForTurn()) {
                         int height = getIcon().getIconHeight();
-                        dimPenaltyCard((Graphics2D) lifted, 0, getHeight() - height, getIcon().getIconWidth(), height);
+                        dimPenaltyCard((Graphics2D) lifted, player, 0, getHeight() - height, getIcon().getIconWidth(), height);
                     }
                     lifted.dispose();
                 }
@@ -967,6 +1318,24 @@ final class GamePanel extends JPanel {
             }
         }
         state = incoming;
+        if (state.has("stock")) {
+            int stock = state.get("stock").getAsInt();
+            stockCap = Math.max(stockCap, stock);
+            if (stockShown < 0) stockShown = stock;
+            if (lastStock >= 0 && stock > lastStock) { // the pile ran dry and was rebuilt: empty it, then bring the new cards in
+                refillStarted = System.nanoTime();
+                refillTo = stock;
+                var pile = new java.util.ArrayList<>(discard); // everything under the top card leaves the table, newest first
+                var top = pile.isEmpty() ? null : pile.remove(pile.size() - 1);
+                java.util.Collections.reverse(pile);
+                refillSources = pile.stream().limit(8).toList();
+                discard.clear();
+                if (top != null) discard.addLast(top);
+                stockShown = 0;
+            }
+            lastStock = stock;
+        }
+        timer.start();
         var newTop = state.getAsJsonObject("top");
         if (!newTop.equals(top)) {
             top = newTop;
@@ -1031,20 +1400,29 @@ final class GamePanel extends JPanel {
             card.setEnabled(myTurn && (!stacking || art.equals("WILD_FOUR") || art.endsWith("_DRAW_TWO")));
         }
         uno.setEnabled(false);
+        var open = new java.util.HashSet<String>();
         if (!ended && state != null) {
             for (var item : state.getAsJsonArray("unoOpen")) {
                 String name = item.getAsString();
+                open.add(name);
                 if (player.equals(name)) uno.setEnabled(hand.size() == 1);
             }
         }
-        if (uno.isEnabled() || !activeTurnPlayer().isEmpty()) glowPulse.start();
+        unoSince.keySet().retainAll(open);
+        for (String name : open)
+            if (unoSince.putIfAbsent(name, System.nanoTime()) == null) {
+                unoWarningTimer.setRepeats(false);
+                unoWarningTimer.restart(); // repaint once the 1s grace period ends
+            }
+        if (uno.isEnabled() || !unoSince.isEmpty() || !activeTurnPlayer().isEmpty()) glowPulse.start();
         else glowPulse.stop();
         localBadge.getParent().repaint();
+        cards.repaint();
         board.repaint();
     }
 
     private void playCard(JsonObject card, JButton button) {
-        if (pendingPlay != null) return;
+        if (pendingPlay != null || animationProgress(refillStarted, REFILL_MS) < 1) return; // no plays while the pile is rebuilt
         String id = Wire.string(card, "id");
         if (incomingCards.containsKey(id)) return;
         cardSounds.select();
@@ -1064,8 +1442,7 @@ final class GamePanel extends JPanel {
     }
 
     void rejectAction(String message) {
-        moveError.setText(message);
-        moveError.setVisible(true);
+        // No banner: a refused card simply goes back to the hand.
         if (pendingPlay == null) return;
         pendingPlay = null;
         clearWildPreview();
@@ -1097,10 +1474,21 @@ final class GamePanel extends JPanel {
                 clearWildPreview();
             }
             timer.start();
+        } else if (action.equals("CALL_UNO")) {
+            unoBurstPlayer = Wire.string(message, "player");
+            unoBurstStarted = System.nanoTime();
+            timer.start();
         } else if (action.equals("DRAW_CARD") || action.equals("CATCH_UNO")) {
             if (action.equals("DRAW_CARD") && count > 0) cardSounds.draw();
             String recipient = Wire.string(message, "player");
             if (action.equals("DRAW_CARD") && recipient.equals(penaltyPlayer)) penaltyPlayer = null;
+            if (action.equals("CATCH_UNO") && count > 0) { // same "+N" and greyed cards as a forced draw
+                penaltyPlayer = recipient;
+                penaltyAmount = count;
+                penaltyStarted = System.nanoTime();
+                caughtPenalty = true;
+                timer.start();
+            }
             if (count > 0 && player.equals(recipient)) expectDrawnCards = true;
             else if (count > 0 && state != null) {
                 var counts = state.getAsJsonObject("counts");
@@ -1277,6 +1665,14 @@ final class GamePanel extends JPanel {
                 Point anchor = opponentBadgeAnchor(Math.floorMod(seat - south, players.size()));
                 int top = badgeTop(anchor.y, size, labelHeight, gamePixels(4));
                 if (new Rectangle(anchor.x, top, size, size).contains(position)) return name;
+                int offset = Math.floorMod(seat - south, players.size());
+                boolean north = isNorthSeat(offset);
+                double scale = opponentScale();
+                int cardHalf = (int) Math.ceil(17 * scale);
+                int count = state.getAsJsonObject("counts").get(name).getAsInt();
+                for (var card : opponentHandLayout(count, scale, north, !north && offset == 1))
+                    if (new Rectangle(card.x() - cardHalf, card.y() - cardHalf, 2 * cardHalf, 2 * cardHalf).contains(position))
+                        return name; // the whole seat counts: profile photo and cards
             }
             return null;
         }
@@ -1428,15 +1824,19 @@ final class GamePanel extends JPanel {
             double scale = discardScale();
             double stockScale = opponentScale();
             var stack = (Graphics2D) g.create();
-            for (int depth = stockDepth(); depth > 0; depth--) {
+            double fill = stockShown < 0 ? 1 : stockCap > 0 ? Math.min(1, stockShown / stockCap) : 0;
+            int top = stockDepth() - (int) Math.round(stockDepth() * fill); // the bottom stays put, the top face sinks as cards leave
+            for (int depth = stockDepth(); depth > top; depth--) {
                 g.setColor(depth % 3 == 0 ? new Color(196, 199, 206) : new Color(232, 233, 237));
                 g.fill(stockTransform(depth).createTransformedShape(
                     new java.awt.geom.Rectangle2D.Double(-11 * stockScale, -17 * stockScale,
                         22 * stockScale, 34 * stockScale)));
             }
-            stack.transform(stockTransform(0));
-            sprites.paintOutlined(stack, "BACK", (int) (-11 * stockScale), (int) (-17 * stockScale), stockScale);
+            stack.transform(stockTransform(top));
+            if (fill > 0 && stockShown != 0) // an empty pile shows nothing until the new deck starts to appear
+                sprites.paintOutlined(stack, "BACK", (int) (-11 * stockScale), (int) (-17 * stockScale), stockScale);
             stack.dispose();
+            paintRefillCards(g, stockScale, scale);
             for (Discard played : discard) {
                 if (playedCard != null && played.id().equals(playedCard.id())) continue;
                 if (playQueue.stream().anyMatch(motion -> played.id().equals(motion.id()))) continue;
@@ -1462,6 +1862,29 @@ final class GamePanel extends JPanel {
                     (int) (startY + (endY - startY) * progress), flight.fromStock() ? stockScale : scale, 0);
             }
             g.dispose();
+        }
+
+        /** Face-down cards slide from the discard pile back to the draw pile one after another while it refills. */
+        private void paintRefillCards(Graphics2D g, double stockScale, double scale) {
+            double progress = animationProgress(refillStarted, REFILL_MS);
+            if (progress >= 1) return;
+            // Oldest first so the pile still stacks correctly; a card stays put until its own flight begins.
+            for (int k = refillSources.size() - 1; k >= 0; k--) {
+                double t = (progress - .05 - k * .09) / .3;
+                if (t >= 1) continue;
+                var from = refillSources.get(k);
+                double startAngle = discardAngle(from.offset()) + from.heading();
+                int startX = discardX(from.offset()), startY = discardY(from.offset());
+                if (t <= 0) {
+                    card(g, from.art(), startX, startY, scale, startAngle, 0, from.color());
+                    continue;
+                }
+                double ease = 1 - Math.pow(1 - t, 2);
+                double turn = Math.IEEEremainder(-50 - startAngle, 360); // shortest way round to the draw pile's slant
+                int x = (int) Math.round(startX + (stockX() - startX) * ease);
+                int y = (int) Math.round(startY + (stockY() - startY) * ease - Math.sin(Math.PI * t) * y(.04));
+                card(g, "BACK", x, y, stockScale * (1.5 - .5 * ease), startAngle + turn * ease);
+            }
         }
 
         private void paintSeats(Graphics2D g) {
@@ -1595,11 +2018,11 @@ final class GamePanel extends JPanel {
                 CardPlacement slot = layout[index];
                 if (visible != null && !visible.contains(slot)) continue;
                 card(g, "BACK", slot.x(), slot.y(), scale, slot.angle(), index == layout.length - 1 ? depth : 0);
-                if (name.equals(penaltyPlayer)) {
+                if (dimAmount(name) > 0) {
                     var shade = (Graphics2D) g.create();
                     shade.translate(slot.x(), slot.y());
                     shade.rotate(Math.toRadians(slot.angle()));
-                    dimPenaltyCard(shade, (int) (-11 * scale), (int) (-17 * scale),
+                    dimPenaltyCard(shade, name, (int) (-11 * scale), (int) (-17 * scale),
                         (int) Math.round(22 * scale), (int) Math.round(34 * scale));
                     shade.dispose();
                 }

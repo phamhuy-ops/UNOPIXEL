@@ -23,6 +23,7 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1 server -Port 5050
 
 - Nếu thử nhiều client trên **cùng máy**, dùng địa chỉ `127.0.0.1`.
 - Nếu chơi trên **cùng Wi-Fi hoặc mạng LAN**, người host chạy `ipconfig`, lấy **IPv4 Address** của Wi-Fi hoặc Ethernet đang kết nối và gửi địa chỉ đó cho bạn bè. Ví dụ `192.168.1.23`.
+- Client tự dò máy chủ trong cùng LAN (UDP 45050) và điền sẵn địa chỉ + cổng khi mở; nếu không thấy, nhập tay như bên dưới. Cần cho phép Java qua Windows Firewall (UDP 45050) trên máy host.
 - Nếu chơi từ **khác mạng**, dùng một mạng VPN riêng mà cả nhóm cùng tham gia, rồi kết nối bằng địa chỉ VPN của máy host. `127.0.0.1` chỉ dùng trên chính máy đang chạy server.
 - Nếu không kết nối được trong LAN, kiểm tra lại địa chỉ và cổng, rồi xác nhận Windows Firewall trên máy host cho phép kết nối đến Java qua **TCP 5050** trên mạng riêng.
 

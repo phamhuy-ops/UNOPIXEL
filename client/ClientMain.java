@@ -68,6 +68,14 @@ public final class ClientMain {
                     client.portField.setValue(port);
                     client.resuming = true;
                     client.connect(host, port, "RESUME_RELOAD", "token", resumeToken);
+                } else {
+                    // Fill the LAN server's address and port automatically, unless the user already typed their own.
+                    String initialHost = client.hostField.getText();
+                    new Thread(() -> shared.Discovery.find(2000).ifPresent(found -> SwingUtilities.invokeLater(() -> {
+                        if (!client.hostField.getText().equals(initialHost)) return;
+                        client.hostField.setText(found.getAddress().getHostAddress());
+                        client.portField.setValue(found.getPort());
+                    })), "uno-discover").start();
                 }
             } catch (IOException | RuntimeException ex) {
                 JOptionPane.showMessageDialog(null, ex.getMessage(), "Unable to open UnoPixel", JOptionPane.ERROR_MESSAGE);

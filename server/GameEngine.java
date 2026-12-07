@@ -46,6 +46,12 @@ public final class GameEngine {
         color = first.color();
     }
 
+    /** Hands the first turn to the given player; play then runs clockwise (direction 1 follows the seating order). */
+    public void startWith(String player) {
+        require(active.contains(player), "Unknown player");
+        turn = active.indexOf(player);
+    }
+
     public String current() { return over() ? null : active.get(turn); }
     public Card top() { return discard.get(discard.size() - 1); }
     public Color color() { return color; }

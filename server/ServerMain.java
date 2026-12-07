@@ -29,6 +29,7 @@ public final class ServerMain {
         try (var db = new UserRepository(path); var socket = new ServerSocket(port)) {
             var server = new ServerMain(db);
             System.out.println("UnoPixel listening on TCP " + socket.getLocalPort());
+            shared.Discovery.serve(socket.getLocalPort());
             while (true) {
                 Socket client = socket.accept();
                 new Thread(() -> server.serve(client), "uno-reader").start();
@@ -349,16 +350,18 @@ public final class ServerMain {
             refreshLobby();
             return;
         }
-        dealGame(room);
+        dealGame(room, false);
     }
 
-    private void dealGame(Room room) {
+    private void dealGame(Room room, boolean randomFirst) {
         room.turnPaused = false;
         room.penaltyRecipient = null;
         room.rematchVotes.clear();
         room.ids.clear();
         room.roundAvatars.clear();
-        room.game = new GameEngine(room.members.stream().map(member -> member.user.name()).toList());
+        var names = room.members.stream().map(member -> member.user.name()).toList();
+        room.game = new GameEngine(names);
+        if (randomFirst) room.game.startWith(names.get(new java.util.Random().nextInt(names.size()))); // rematches open with a random player
         room.members.forEach(member -> {
             room.ids.put(member.user.name(), member.user.id());
             room.roundAvatars.put(member.user.name(), member.avatarId);
@@ -525,7 +528,7 @@ public final class ServerMain {
         var members = room.members.stream().map(member -> member.user.name()).toList();
         for (Peer peer : room.members)
             peer.send("REMATCH_VOTES", "members", members, "votes", room.rematchVotes);
-        if (members.size() >= 2 && room.rematchVotes.containsAll(members)) dealGame(room);
+        if (members.size() >= 2 && room.rematchVotes.containsAll(members)) dealGame(room, true);
     }
 
     private void returnToWaiting(Room room) {
